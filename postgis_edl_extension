@@ -1,0 +1,473 @@
+"""
+postgis_edl_extension.py
+Standalone FastAPI APIRouter & async PostgreSQL 16 / PostGIS 3.4 persistence +
+NASA Earthdata Login (EDL) S3-to-HTTPS Bearer fallback module.
+Plugs directly into nisar_master.py via `register_postgis_edl_routes(app)`.
+"""
+
+from __future__ import annotations
+
+import asyncio
+import hashlib
+import json
+import logging
+import os
+import re
+import xml.etree.ElementTree as ET
+from datetime import datetime, timezone
+from typing import Any, Dict, List, Optional
+
+import boto3
+from botocore.config import Config
+from botocore.exceptions import BotoCoreError, ClientError
+from fastapi import APIRouter, FastAPI, HTTPException
+import httpx
+from pydantic import BaseModel, Field, field_validator
+from sqlalchemy import text
+from sqlalchemy.ext.asyncio import AsyncEngine, AsyncSession, create_async_engine
+from sqlalchemy.orm import sessionmaker
+
+logger = logging.getLogger("nisar.postgis_edl_extension")
+
+DATABASE_URL = os.getenv(
+    "DATABASE_URL",
+    "postgresql+asyncpg://nisar:nisar_secret@db:5432/nisar_catalog",
+)
+ASF_S3_CREDENTIALS_URL = os.getenv(
+    "ASF_S3_CREDENTIALS_URL",
+    "https://nisar.asf.earthdatacloud.nasa.gov/s3credentials",
+)
+ASF_DATAPOOL_BASE_URL = os.getenv(
+    "ASF_DATAPOOL_BASE_URL",
+    "https://datapool.asf.alaska.edu/NISAR_OE",
+)
+AWS_REGION = os.getenv("AWS_REGION", "us-west-2")
+
+GRANULE_REGEX = re.compile(
+    r"^NISAR_ANC_J_PR_(POE|MOE|NOE|FOE)_\d{8}T\d{6}_\d{8}T\d{6}_\d{8}T\d{6}$"
+)
+
+engine: AsyncEngine = create_async_engine(DATABASE_URL, pool_pre_ping=True)
+AsyncSessionLocal = sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
+
+router = APIRouter(prefix="/api/v1", tags=["PostGIS Persistence & EDL S3-HTTPS Sync"])
+
+
+# ---------------------------------------------------------------------------
+# Pydantic Models
+# ---------------------------------------------------------------------------
+class GranulePersistIn(BaseModel):
+    granule_id: str
+    concept_id: str = "C2727908375-ASF"
+    product_type: str
+    latency_class: str
+    sampling_sec: int = Field(gt=0)
+    creation_time: datetime
+    validity_start: datetime
+    validity_end: datetime
+    file_size_bytes: int = Field(gt=0)
+    checksum_sha256: str = Field(min_length=64, max_length=64)
+    bbox_wkt: str = "POLYGON((-180 -90, 180 -90, 180 90, -180 90, -180 -90))"
+    raw_metadata: Dict[str, Any] = Field(default_factory=dict)
+
+    @field_validator("granule_id")
+    @classmethod
+    def validate_granule_id(cls, value: str) -> str:
+        if not GRANULE_REGEX.match(value):
+            raise ValueError(f"Invalid NISAR_OE granule identifier: {value}")
+        return value
+
+    @field_validator("validity_end")
+    @classmethod
+    def validate_window(cls, value: datetime, info) -> datetime:
+        start = info.data.get("validity_start")
+        if start and value <= start:
+            raise ValueError("validity_end must exceed validity_start")
+        return value
+
+
+class RegressionPersistIn(BaseModel):
+    region_id: str
+    epoch_count: int = Field(ge=2)
+    slope_cm_per_day: float
+    velocity_cm_per_yr: float
+    intercept_cm: float
+    r_squared: float = Field(ge=0.0, le=1.0)
+    rmse_cm: float = Field(ge=0.0)
+    projection_30d_cm: float
+
+
+class PersistBundleIn(BaseModel):
+    granules: List[GranulePersistIn] = Field(default_factory=list)
+    regression: Optional[RegressionPersistIn] = None
+
+
+class EdlSyncRequestIn(BaseModel):
+    granule_id: str
+    product_type: Optional[str] = None
+    edl_token: Optional[str] = None
+    max_vectors: int = Field(default=120, ge=1, le=20000)
+    persist_to_postgis: bool = True
+
+    @field_validator("granule_id")
+    @classmethod
+    def validate_gid(cls, value: str) -> str:
+        if not GRANULE_REGEX.match(value):
+            raise ValueError(f"Invalid NISAR_OE granule identifier: {value}")
+        return value
+
+
+# ---------------------------------------------------------------------------
+# NASA Earthdata EDL -> ASF Cumulus S3 with Off-Cloud HTTPS Bearer Fallback
+# ---------------------------------------------------------------------------
+def parse_s3_uri(s3_uri: str) -> tuple[str, str]:
+    if not s3_uri.startswith("s3://"):
+        raise ValueError(f"Expected s3:// URI, got {s3_uri}")
+    bucket, _, key = s3_uri[5:].partition("/")
+    if not bucket or not key:
+        raise ValueError(f"Malformed S3 URI: {s3_uri}")
+    return bucket, key
+
+
+def build_uris_for_granule(granule_id: str, product_type: Optional[str] = None) -> tuple[str, str]:
+    inferred_pt = product_type or granule_id.split("_")[4]
+    s3_uri = f"s3://sds-n-cumulus-prod-nisar-products/{inferred_pt}/{granule_id}.xml"
+    https_uri = f"{ASF_DATAPOOL_BASE_URL.rstrip('/')}/{inferred_pt}/{granule_id}.xml"
+    return s3_uri, https_uri
+
+
+def parse_nisar_oe_xml(xml_bytes: bytes, max_vectors: int = 120) -> List[Dict[str, Any]]:
+    root = ET.fromstring(xml_bytes)
+    vectors: List[Dict[str, Any]] = []
+    for elem in root.iter():
+        tag = elem.tag.split("}")[-1]
+        if tag in ("OSV", "StateVector", "OrbitStateVector"):
+            children = {c.tag.split("}")[-1]: (c.text or "").strip() for c in elem}
+            utc_str = children.get("UTC") or children.get("Epoch") or children.get("Time")
+            x, y, z = children.get("X"), children.get("Y"), children.get("Z")
+            vx = children.get("VX") or children.get("Vx")
+            vy = children.get("VY") or children.get("Vy")
+            vz = children.get("VZ") or children.get("Vz")
+            if utc_str and all(v is not None for v in (x, y, z, vx, vy, vz)):
+                clean_utc = utc_str.replace("UTC=", "").strip()
+                if not clean_utc.endswith("Z") and "+" not in clean_utc:
+                    clean_utc += "Z"
+                vectors.append(
+                    {
+                        "epoch_utc": datetime.fromisoformat(clean_utc.replace("Z", "+00:00")).isoformat(),
+                        "x_m": float(x),
+                        "y_m": float(y),
+                        "z_m": float(z),
+                        "vx_m_s": float(vx),
+                        "vy_m_s": float(vy),
+                        "vz_m_s": float(vz),
+                    }
+                )
+                if len(vectors) >= max_vectors:
+                    break
+    return vectors
+
+
+async def exchange_edl_for_asf_s3_creds(edl_token: str) -> Dict[str, str]:
+    headers = {"Authorization": f"Bearer {edl_token.strip()}"}
+    async with httpx.AsyncClient(follow_redirects=True, timeout=20.0) as client:
+        resp = await client.get(ASF_S3_CREDENTIALS_URL, headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"ASF Cumulus S3 credential exchange failed (HTTP {resp.status_code}): {resp.text[:200]}"
+            )
+        creds = resp.json()
+        for req_key in ("accessKeyId", "secretAccessKey", "sessionToken"):
+            if req_key not in creds:
+                raise RuntimeError(f"ASF credential response missing '{req_key}'")
+        return creds
+
+
+def _download_s3_sync(s3_uri: str, creds: Dict[str, str]) -> bytes:
+    bucket, key = parse_s3_uri(s3_uri)
+    cfg = Config(
+        region_name=AWS_REGION,
+        connect_timeout=8,
+        read_timeout=15,
+        retries={"max_attempts": 1, "mode": "standard"},
+    )
+    s3 = boto3.client(
+        "s3",
+        region_name=AWS_REGION,
+        aws_access_key_id=creds["accessKeyId"],
+        aws_secret_access_key=creds["secretAccessKey"],
+        aws_session_token=creds["sessionToken"],
+        config=cfg,
+    )
+    return s3.get_object(Bucket=bucket, Key=key)["Body"].read()
+
+
+async def _download_https_bearer(https_url: str, edl_token: str) -> bytes:
+    headers = {"Authorization": f"Bearer {edl_token.strip()}"}
+    async with httpx.AsyncClient(follow_redirects=True, timeout=30.0) as client:
+        resp = await client.get(https_url, headers=headers)
+        if resp.status_code != 200:
+            raise RuntimeError(
+                f"ASF HTTPS Bearer fallback failed (HTTP {resp.status_code}) for {https_url}"
+            )
+        return resp.content
+
+
+async def fetch_nisar_oe_dual_path(
+    s3_uri: str,
+    https_uri: str,
+    edl_token: Optional[str] = None,
+    max_vectors: int = 120,
+) -> Dict[str, Any]:
+    token = (edl_token or os.getenv("EARTHDATA_TOKEN", "")).strip()
+    if not token:
+        raise PermissionError(
+            "Missing NASA Earthdata EDL Bearer token (set EARTHDATA_TOKEN or pass edl_token)"
+        )
+
+    source_mode = "ASF_S3_EDL_LIVE"
+    resolved_uri = s3_uri
+    s3_error: Optional[str] = None
+    cred_exp = datetime.now(timezone.utc).isoformat()
+
+    try:
+        creds = await exchange_edl_for_asf_s3_creds(token)
+        cred_exp = creds.get("expiration", cred_exp)
+        raw_bytes = await asyncio.to_thread(_download_s3_sync, s3_uri, creds)
+    except (ClientError, BotoCoreError, RuntimeError, TimeoutError, OSError) as exc:
+        s3_error = str(exc)
+        logger.warning("Direct S3 unavailable (%s); falling back to HTTPS Bearer.", s3_error)
+        raw_bytes = await _download_https_bearer(https_uri, token)
+        source_mode = "ASF_HTTPS_EDL_FALLBACK"
+        resolved_uri = https_uri
+
+    sha256_hex = hashlib.sha256(raw_bytes).hexdigest()
+    vectors = parse_nisar_oe_xml(raw_bytes, max_vectors=max_vectors)
+
+    return {
+        "s3_uri": s3_uri,
+        "https_uri": https_uri,
+        "resolved_source_uri": resolved_uri,
+        "source_mode": source_mode,
+        "fallback_triggered": source_mode == "ASF_HTTPS_EDL_FALLBACK",
+        "s3_failure_reason": s3_error,
+        "credential_expiration": cred_exp,
+        "byte_size": len(raw_bytes),
+        "sha256": sha256_hex,
+        "vector_count_parsed": len(vectors),
+        "vectors": vectors,
+    }
+
+
+# ---------------------------------------------------------------------------
+# PostGIS Persistence & DAAC Audit Helpers
+# ---------------------------------------------------------------------------
+async def ensure_postgis_tables(session: AsyncSession) -> None:
+    await session.execute(text("CREATE EXTENSION IF NOT EXISTS postgis"))
+    await session.execute(
+        text(
+            """
+            CREATE TABLE IF NOT EXISTS ephemeris_state_vectors (
+                id              BIGSERIAL PRIMARY KEY,
+                granule_id      VARCHAR(128) NOT NULL,
+                epoch_utc       TIMESTAMPTZ NOT NULL,
+                x_m             DOUBLE PRECISION NOT NULL,
+                y_m             DOUBLE PRECISION NOT NULL,
+                z_m             DOUBLE PRECISION NOT NULL,
+                vx_m_s          DOUBLE PRECISION NOT NULL,
+                vy_m_s          DOUBLE PRECISION NOT NULL,
+                vz_m_s          DOUBLE PRECISION NOT NULL,
+                source_mode     VARCHAR(32) NOT NULL DEFAULT 'ASF_S3_EDL_LIVE',
+                synced_at       TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+                UNIQUE (granule_id, epoch_utc)
+            )
+            """
+        )
+    )
+
+
+# ---------------------------------------------------------------------------
+# FastAPI Routes
+# ---------------------------------------------------------------------------
+@router.post("/postgis/persist")
+async def persist_to_postgis(payload: PersistBundleIn) -> Dict[str, Any]:
+    if not payload.granules and payload.regression is None:
+        raise HTTPException(status_code=400, detail="Provide at least one granule or regression model")
+
+    try:
+        async with AsyncSessionLocal() as session:
+            async with session.begin():
+                for g in payload.granules:
+                    cab = "CAB-ASF-DB-01" if g.product_type in ("POE", "MOE") else "CAB-ASF-OBJ-02"
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO granules (
+                                granule_id, concept_id, cabinet_id, product_type, latency_class,
+                                sampling_sec, creation_time, validity_start, validity_end,
+                                file_size_bytes, checksum_sha256, footprint, raw_metadata
+                            ) VALUES (
+                                :granule_id, :concept_id, :cabinet_id, :product_type, :latency_class,
+                                :sampling_sec, :creation_time, :validity_start, :validity_end,
+                                :file_size_bytes, :checksum_sha256,
+                                ST_GeomFromText(:bbox_wkt, 4326), CAST(:raw_metadata AS jsonb)
+                            )
+                            ON CONFLICT (granule_id) DO UPDATE SET
+                                file_size_bytes = EXCLUDED.file_size_bytes,
+                                checksum_sha256 = EXCLUDED.checksum_sha256,
+                                raw_metadata = EXCLUDED.raw_metadata,
+                                ingested_at = NOW()
+                            """
+                        ),
+                        {
+                            **g.model_dump(exclude={"raw_metadata"}),
+                            "cabinet_id": cab,
+                            "raw_metadata": json.dumps(g.raw_metadata),
+                        },
+                    )
+
+                if payload.regression is not None:
+                    r = payload.regression
+                    await session.execute(
+                        text(
+                            """
+                            INSERT INTO regression_models (
+                                region_id, epoch_count, slope_cm_per_day, velocity_cm_per_yr,
+                                intercept_cm, r_squared, rmse_cm, projection_30d_cm
+                            ) VALUES (
+                                :region_id, :epoch_count, :slope_cm_per_day, :velocity_cm_per_yr,
+                                :intercept_cm, :r_squared, :rmse_cm, :projection_30d_cm
+                            )
+                            ON CONFLICT (region_id) DO UPDATE SET
+                                epoch_count = EXCLUDED.epoch_count,
+                                slope_cm_per_day = EXCLUDED.slope_cm_per_day,
+                                velocity_cm_per_yr = EXCLUDED.velocity_cm_per_yr,
+                                intercept_cm = EXCLUDED.intercept_cm,
+                                r_squared = EXCLUDED.r_squared,
+                                rmse_cm = EXCLUDED.rmse_cm,
+                                projection_30d_cm = EXCLUDED.projection_30d_cm,
+                                computed_at = NOW()
+                            """
+                        ),
+                        r.model_dump(),
+                    )
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"PostGIS persistence error: {exc}") from exc
+
+    return {
+        "status": "persisted",
+        "granules_upserted": len(payload.granules),
+        "regression_region": payload.regression.region_id if payload.regression else None,
+    }
+
+
+@router.get("/postgis/granules")
+async def query_postgis_granules(product_type: Optional[str] = None) -> Dict[str, Any]:
+    sql = """
+        SELECT granule_id, cabinet_id, product_type, latency_class, sampling_sec,
+               validity_start, validity_end, file_size_bytes, checksum_sha256,
+               ST_AsText(footprint) AS footprint_wkt, raw_metadata
+        FROM granules
+    """
+    params: Dict[str, Any] = {}
+    if product_type:
+        sql += " WHERE product_type = :pt"
+        params["pt"] = product_type.upper()
+    sql += " ORDER BY product_type, validity_start DESC"
+
+    try:
+        async with AsyncSessionLocal() as session:
+            res = await session.execute(text(sql), params)
+            rows = [dict(r._mapping) for r in res.fetchall()]
+    except Exception as exc:
+        raise HTTPException(status_code=503, detail=f"PostGIS query error: {exc}") from exc
+
+    return {"count": len(rows), "granules": rows}
+
+
+@router.post("/edl/sync-s3-vectors")
+async def sync_edl_s3_or_https_vectors(req: EdlSyncRequestIn) -> Dict[str, Any]:
+    s3_uri, https_uri = build_uris_for_granule(req.granule_id, req.product_type)
+    try:
+        result = await fetch_nisar_oe_dual_path(
+            s3_uri=s3_uri,
+            https_uri=https_uri,
+            edl_token=req.edl_token,
+            max_vectors=req.max_vectors,
+        )
+    except PermissionError as exc:
+        raise HTTPException(status_code=401, detail=str(exc)) from exc
+    except Exception as exc:
+        raise HTTPException(status_code=502, detail=f"EDL S3/HTTPS sync failed: {exc}") from exc
+
+    persisted_count = 0
+    if req.persist_to_postgis and result["vectors"]:
+        try:
+            async with AsyncSessionLocal() as session:
+                async with session.begin():
+                    await ensure_postgis_tables(session)
+                    for v in result["vectors"]:
+                        await session.execute(
+                            text(
+                                """
+                                INSERT INTO ephemeris_state_vectors (
+                                    granule_id, epoch_utc, x_m, y_m, z_m, vx_m_s, vy_m_s, vz_m_s, source_mode
+                                ) VALUES (
+                                    :gid, :epoch_utc, :x_m, :y_m, :z_m, :vx_m_s, :vy_m_s, :vz_m_s, :mode
+                                )
+                                ON CONFLICT (granule_id, epoch_utc) DO UPDATE SET
+                                    x_m = EXCLUDED.x_m,
+                                    y_m = EXCLUDED.y_m,
+                                    z_m = EXCLUDED.z_m,
+                                    source_mode = EXCLUDED.source_mode,
+                                    synced_at = NOW()
+                                """
+                            ),
+                            {
+                                "gid": req.granule_id,
+                                "epoch_utc": datetime.fromisoformat(v["epoch_utc"]),
+                                "x_m": v["x_m"],
+                                "y_m": v["y_m"],
+                                "z_m": v["z_m"],
+                                "vx_m_s": v["vx_m_s"],
+                                "vy_m_s": v["vy_m_s"],
+                                "vz_m_s": v["vz_m_s"],
+                                "mode": result["source_mode"],
+                            },
+                        )
+                        persisted_count += 1
+        except Exception as exc:
+            raise HTTPException(status_code=503, detail=f"State vector DB write failed: {exc}") from exc
+
+    return {
+        "status": "synced",
+        "granule_id": req.granule_id,
+        "source_mode": result["source_mode"],
+        "fallback_triggered": result["fallback_triggered"],
+        "resolved_source_uri": result["resolved_source_uri"],
+        "byte_size": result["byte_size"],
+        "sha256": result["sha256"],
+        "vector_count_parsed": result["vector_count_parsed"],
+        "vectors_persisted": persisted_count,
+        "sample_vectors": result["vectors"][:3],
+    }
+
+
+def register_postgis_edl_routes(app: FastAPI) -> FastAPI:
+    """Attach PostGIS persistence & EDL S3-to-HTTPS endpoints to an existing FastAPI app."""
+    app.include_router(router)
+    return app
+
+
+if __name__ == "__main__":
+    sample_xml = b"""<?xml version="1.0" encoding="UTF-8"?>
+    <NISAR_OE>
+      <OSV>
+        <UTC>2026-10-31T20:59:42Z</UTC>
+        <X>-2418912.45</X><Y>-4721034.12</Y><Z>3561029.88</Z>
+        <VX>4812.11</VX><VY>-4190.33</VY><VZ>-5120.77</VZ>
+      </OSV>
+    </NISAR_OE>"""
+    parsed = parse_nisar_oe_xml(sample_xml)
+    assert len(parsed) == 1 and abs(parsed[0]["x_m"] - (-2418912.45)) < 1e-6
+    print("[PASS] postgis_edl_extension.py syntax and XML OSV parser verified:", parsed[0])
