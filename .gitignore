@@ -1,3 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TARGET_DIR="${1:-nisar-ephemeris-platform}"
+
+if [ ! -d "$TARGET_DIR" ]; then
+  echo "[ERROR] Directory '$TARGET_DIR' not found. Run bootstrap_nisar_daac_stack.sh first." >&2
+  exit 1
+fi
+
+echo "[1/2] Writing unified .gitignore (Flutter/Dart/Mobile + Python/Docker/NISAR Data) into $TARGET_DIR/.gitignore..."
+cat << 'EOF' > "$TARGET_DIR/.gitignore"
 # Miscellaneous
 *.class
 *.lock
@@ -121,3 +133,35 @@ app.*.symbols
 !**/ios/**/default.perspectivev3
 !/packages/flutter_tools/test/data/dart_dependencies_test/**/.packages
 !/dev/ci/**/Gemfile.lock
+
+# NISAR DAAC Stack, Python, Secrets & Large Raster Artifacts
+__pycache__/
+*.py[cod]
+*$py.class
+.venv/
+venv/
+.env
+.env.local
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.DS_Store
+data/dem/*.tif
+data/dem/*.tiff
+!data/seed_catalog.json
+EOF
+
+echo "[2/2] Ensuring .env.example template exists in $TARGET_DIR/.env.example..."
+if [ ! -f "$TARGET_DIR/.env.example" ]; then
+  cat << 'EOF' > "$TARGET_DIR/.env.example"
+POSTGRES_USER=nisar
+POSTGRES_PASSWORD=nisar_secret
+POSTGRES_DB=nisar_catalog
+DATABASE_URL=postgresql+asyncpg://nisar:nisar_secret@db:5432/nisar_catalog
+EARTHDATA_TOKEN=
+AWS_REGION=us-west-2
+SRTM_DEM_PATH=/data/dem/phx_basin_srtm.tif
+EOF
+fi
+
+echo "[DONE] Repository ignore rules & .env.example applied to ./${TARGET_DIR}"
