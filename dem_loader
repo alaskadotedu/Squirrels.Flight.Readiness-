@@ -1,3 +1,15 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+TARGET_DIR="${1:-nisar-ephemeris-platform}"
+
+if [ ! -d "$TARGET_DIR/backend" ]; then
+  echo "[ERROR] Directory '$TARGET_DIR/backend' not found. Run bootstrap_nisar_stack.sh first." >&2
+  exit 1
+fi
+
+echo "[1/5] Writing $TARGET_DIR/backend/dem_loader.py..."
+cat << 'EOF' > "$TARGET_DIR/backend/dem_loader.py"
 import io
 import os
 from typing import Any, Dict, Optional, Tuple
@@ -127,3 +139,104 @@ def load_dem_grid_from_geotiff(
     finally:
         if memfile is not None:
             memfile.close()
+EOF
+
+echo "[2/5] Writing $TARGET_DIR/backend/dem_routes.py..."
+cat << 'EOF' > "$TARGET_DIR/backend/dem_routes.py"
+import hashlib
+import os
+from fastapi import APIRouter, File, HTTPException, Query, UploadFile
+from dem_loader import DEFAULT_DEM_PATH, load_dem_grid_from_geotiff
+
+router = APIRouter(prefix="/api/v1/dem", tags=["srtm-dem"])
+
+@router.get("/grid")
+async def get_active_dem_grid(grid_size: int = Query(default=48, ge=8, le=256)):
+    try:
+        return load_dem_grid_from_geotiff(DEFAULT_DEM_PATH, grid_size=grid_size)
+    except Exception as exc:
+        raise HTTPException(status_code=500, detail=f"DEM load failure: {exc}") from exc
+
+@router.post("/upload")
+async def upload_srtm_geotiff(
+    file: UploadFile = File(...),
+    grid_size: int = Query(default=48, ge=8, le=256),
+):
+    filename = file.filename or "uploaded_dem.tif"
+    if not filename.lower().endswith((".tif", ".tiff")):
+        raise HTTPException(status_code=422, detail="Only .tif or .tiff GeoTIFF rasters are supported")
+
+    raw_bytes = await file.read()
+    if not raw_bytes:
+        raise HTTPException(status_code=422, detail="Uploaded GeoTIFF file is empty")
+
+    try:
+        grid_payload = load_dem_grid_from_geotiff(raw_bytes, grid_size=grid_size)
+    except Exception as exc:
+        raise HTTPException(status_code=422, detail=f"Invalid GeoTIFF raster: {exc}") from exc
+
+    os.makedirs(os.path.dirname(DEFAULT_DEM_PATH), exist_ok=True)
+    with open(DEFAULT_DEM_PATH, "wb") as out:
+        out.write(raw_bytes)
+
+    grid_payload["dem_source"] = filename
+    grid_payload["sha256"] = hashlib.sha256(raw_bytes).hexdigest()
+    return grid_payload
+EOF
+
+echo "[3/5] Updating $TARGET_DIR/backend/requirements.txt with rasterio & python-multipart..."
+if [ -f "$TARGET_DIR/backend/requirements.txt" ]; then
+  grep -q "^rasterio==" "$TARGET_DIR/backend/requirements.txt" || echo "rasterio==1.4.3" >> "$TARGET_DIR/backend/requirements.txt"
+  grep -q "^python-multipart==" "$TARGET_DIR/backend/requirements.txt" || echo "python-multipart==0.0.20" >> "$TARGET_DIR/backend/requirements.txt"
+fi
+
+echo "[4/5] Wiring dem_routes & rasterio DEM mesh loading into $TARGET_DIR/backend/main.py..."
+TARGET_DIR="$TARGET_DIR" python3 - << 'PY'
+import os
+import re
+from pathlib import Path
+
+target_dir = os.environ["TARGET_DIR"]
+main_path = Path(f"{target_dir}/backend/main.py")
+text = main_path.read_text(encoding="utf-8")
+
+if "from dem_routes import router as dem_router" not in text:
+    text = text.replace(
+        "app = FastAPI(",
+        "from dem_loader import DEFAULT_DEM_PATH, load_dem_grid_from_geotiff\nfrom dem_routes import router as dem_router\n\napp = FastAPI(",
+    )
+    text += "\napp.include_router(dem_router)\n"
+
+# Replace synthetic mesh elevation block inside get_forecast with rasterio DEM loader if present
+old_mesh_block = re.search(
+    r"    # Generate 48x48 Phoenix Basin DEM.*?elevation = .*?\n(?:                .*?\n)+",
+    text,
+)
+if old_mesh_block:
+    replacement = (
+        "    # Load 48x48 EPSG:4326 elevation mesh via rasterio SRTM GeoTIFF loader\n"
+        "    grid_n = 48\n"
+        "    dem_data = load_dem_grid_from_geotiff(DEFAULT_DEM_PATH, grid_size=grid_n)\n"
+        "    elevation = np.array(dem_data['elevation_normalized'], dtype=np.float64)\n"
+        "    xs = np.linspace(-1.0, 1.0, grid_n)\n"
+        "    zs = np.linspace(-1.0, 1.0, grid_n)\n"
+        "    X, Z = np.meshgrid(xs, zs)\n"
+    )
+    text = text[:old_mesh_block.start()] + replacement + text[old_mesh_block.end():]
+
+main_path.write_text(text, encoding="utf-8")
+PY
+
+echo "[5/5] Ensuring ./data volume in $TARGET_DIR/docker-compose.yml is writable for uploaded DEM tiles..."
+if [ -f "$TARGET_DIR/docker-compose.yml" ]; then
+  TARGET_DIR="$TARGET_DIR" python3 - << 'PY'
+import os
+from pathlib import Path
+dc_path = Path(f"{os.environ['TARGET_DIR']}/docker-compose.yml")
+dc_text = dc_path.read_text(encoding="utf-8")
+dc_text = dc_text.replace("- ./data:/data:ro", "- ./data:/data")
+dc_path.write_text(dc_text, encoding="utf-8")
+PY
+fi
+
+echo "[DONE] Patch applied cleanly to $TARGET_DIR (dem_loader.py + /api/v1/dem/grid + /api/v1/dem/upload)."
