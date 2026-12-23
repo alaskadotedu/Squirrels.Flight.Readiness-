@@ -1,0 +1,214 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+ROOT="nisar-ephemeris-platform"
+if [ ! -d "$ROOT" ]; then
+  echo "Error: $ROOT directory not found. Run bootstrap_nisar_stack.sh first." >&2
+  exit 1
+fi
+
+mkdir -p "$ROOT/data/dem"
+
+grep -q "rasterio" "$ROOT/backend/requirements.txt" || cat << 'EOF' >> "$ROOT/backend/requirements.txt"
+rasterio==1.4.3
+python-multipart==0.0.20
+EOF
+
+cat << 'EOF' > "$ROOT/backend/Dockerfile"
+FROM python:3.12-slim
+RUN apt-get update && apt-get install -y --no-install-recommends libexpat1 && rm -rf /var/lib/apt/lists/*
+WORKDIR /app
+COPY requirements.txt .
+RUN pip install --no-cache-dir -r requirements.txt
+COPY . .
+CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8000"]
+EOF
+
+cat << 'EOF' > "$ROOT/backend/dem_loader.py"
+import os
+from typing import Any, Dict, Optional, Tuple
+import numpy as np
+import rasterio
+from rasterio.enums import Resampling
+from rasterio.transform import from_bounds
+from rasterio.warp import reproject
+
+DEFAULT_DEM_PATH = os.getenv("SRTM_DEM_PATH", "/data/dem/phx_basin_srtm.tif")
+
+def generate_synthetic_srtm_geotiff(
+    out_path: str = DEFAULT_DEM_PATH,
+    bbox: Tuple[float, float, float, float] = (-112.25, 33.30, -111.90, 33.60),
+    width: int = 128,
+    height: int = 128,
+) -> str:
+    os.makedirs(os.path.dirname(out_path), exist_ok=True)
+    min_lon, min_lat, max_lon, max_lat = bbox
+    xs = np.linspace(-1.0, 1.0, width, dtype=np.float32)
+    zs = np.linspace(-1.0, 1.0, height, dtype=np.float32)
+    X, Z = np.meshgrid(xs, zs)
+    elev_m = (
+        330.0
+        + 490.0 * np.exp(-((X - 0.35) ** 2 + (Z + 0.25) ** 2) / 0.14)
+        + 385.0 * np.exp(-((X + 0.40) ** 2 + (Z - 0.35) ** 2) / 0.18)
+        + 65.0 * np.sin(5.0 * X) * np.cos(5.0 * Z)
+    ).astype(np.float32)
+    transform = from_bounds(min_lon, min_lat, max_lon, max_lat, width, height)
+    with rasterio.open(
+        out_path, "w", driver="GTiff", height=height, width=width, count=1,
+        dtype="float32", crs="EPSG:4326", transform=transform, nodata=-32768.0, compress="deflate"
+    ) as dst:
+        dst.write(elev_m, 1)
+    return out_path
+
+def load_dem_grid_from_geotiff(
+    source: str | bytes = DEFAULT_DEM_PATH,
+    grid_size: int = 48,
+    target_bbox: Optional[Tuple[float, float, float, float]] = None,
+    vertical_scale: float = 0.00055,
+) -> Dict[str, Any]:
+    if isinstance(source, str) and not os.path.exists(source):
+        generate_synthetic_srtm_geotiff(source)
+    memfile = rasterio.MemoryFile(source) if isinstance(source, bytes) else None
+    dataset_ctx = memfile.open() if memfile is not None else rasterio.open(source)
+    try:
+        with dataset_ctx as src:
+            if target_bbox is not None:
+                min_lon, min_lat, max_lon, max_lat = target_bbox
+            else:
+                b = src.bounds
+                min_lon, min_lat, max_lon, max_lat = b.left, b.bottom, b.right, b.top
+            dst_transform = from_bounds(min_lon, min_lat, max_lon, max_lat, grid_size, grid_size)
+            dst_array = np.full((grid_size, grid_size), np.nan, dtype=np.float32)
+            reproject(
+                source=rasterio.band(src, 1), destination=dst_array,
+                src_transform=src.transform, src_crs=src.crs or "EPSG:4326", src_nodata=src.nodata,
+                dst_transform=dst_transform, dst_crs="EPSG:4326", dst_nodata=np.nan,
+                resampling=Resampling.bilinear,
+            )
+            valid_mask = np.isfinite(dst_array)
+            if not np.any(valid_mask):
+                raise ValueError("Reprojected DEM contains no valid elevation pixels")
+            min_elev_m = float(np.nanmin(dst_array))
+            max_elev_m = float(np.nanmax(dst_array))
+            mean_elev_m = float(np.nanmean(dst_array))
+            filled_m = np.where(valid_mask, dst_array, min_elev_m)
+            rel_elev = (filled_m - min_elev_m) * vertical_scale
+            return {
+                "dem_source": "uploaded_bytes" if isinstance(source, bytes) else os.path.basename(source),
+                "crs": "EPSG:4326",
+                "bbox": [round(min_lon, 6), round(min_lat, 6), round(max_lon, 6), round(max_lat, 6)],
+                "grid_size": grid_size,
+                "min_elevation_m": round(min_elev_m, 2),
+                "max_elevation_m": round(max_elev_m, 2),
+                "mean_elevation_m": round(mean_elev_m, 2),
+                "elevation_normalized": np.round(rel_elev, 5).tolist(),
+            }
+    finally:
+        if memfile is not None:
+            memfile.close()
+EOF
+
+cat << 'EOF' > "$ROOT/backend/dem_routes.py"
+import json
+import os
+from fastapi import APIRouter, File, UploadFile
+from sqlalchemy import text
+from dem_loader import DEFAULT_DEM_PATH, load_dem_grid_from_geotiff
+
+router = APIRouter(prefix="/api/v1/dem", tags=["DEM"])
+
+def register_dem_routes(app, session_factory):
+    @router.post("/upload")
+    async def upload_srtm_dem(file: UploadFile = File(...), grid_size: int = 48):
+        raw_tif = await file.read()
+        os.makedirs(os.path.dirname(DEFAULT_DEM_PATH), exist_ok=True)
+        with open(DEFAULT_DEM_PATH, "wb") as out:
+            out.write(raw_tif)
+        dem_meta = load_dem_grid_from_geotiff(DEFAULT_DEM_PATH, grid_size=grid_size)
+        async with session_factory() as session:
+            async with session.begin():
+                await session.execute(
+                    text("INSERT INTO daac_remediation_ledger (event_type, target_id, details) VALUES ('SRTM_GEOTIFF_INGEST', :src, CAST(:details AS jsonb))"),
+                    {"src": file.filename or "uploaded_srtm.tif", "details": json.dumps({
+                        "min_elevation_m": dem_meta["min_elevation_m"],
+                        "max_elevation_m": dem_meta["max_elevation_m"],
+                        "bbox": dem_meta["bbox"]
+                    })}
+                )
+        return dem_meta
+
+    app.include_router(router)
+EOF
+
+python3 - << 'PY'
+with open("nisar-ephemeris-platform/backend/main.py", "r", encoding="utf-8") as f:
+    src = f.read()
+
+if "dem_routes" not in src:
+    src = src.replace(
+        "from edl_s3_client import fetch_nisar_oe_from_cumulus_s3",
+        "from edl_s3_client import fetch_nisar_oe_from_cumulus_s3\nfrom dem_loader import DEFAULT_DEM_PATH, load_dem_grid_from_geotiff\nfrom dem_routes import register_dem_routes"
+    )
+    src = src.replace(
+        "GRANULE_REGEX =",
+        "register_dem_routes(app, AsyncSessionLocal)\n\nGRANULE_REGEX ="
+    )
+    marker = "    grid_n = 48"
+    end_marker = '        "mesh": {"grid_size": grid_n, "elevation": np.round(elevation, 5).tolist(), "los_30d_cm": np.round(los_field, 5).tolist()},\n    }'
+    start_idx = src.index(marker)
+    end_idx = src.index(end_marker) + len(end_marker)
+    replacement = (
+        '    dem = load_dem_grid_from_geotiff(DEFAULT_DEM_PATH, grid_size=48)\n'
+        '    grid_n = dem["grid_size"]\n'
+        '    xs = np.linspace(-1.0, 1.0, grid_n)\n'
+        '    zs = np.linspace(-1.0, 1.0, grid_n)\n'
+        '    X, Z = np.meshgrid(xs, zs)\n'
+        '    bowl = np.exp(-((X + 0.05)**2 + (Z + 0.05)**2) / 0.22)\n'
+        '    los_field = (float(model_row._mapping["projection_30d_cm"]) * bowl).tolist()\n'
+        '    return {\n'
+        '        "region_id": region_id,\n'
+        '        "model": dict(model_row._mapping),\n'
+        '        "epochs": epochs,\n'
+        '        "dem_metadata": {k: dem[k] for k in ("dem_source", "crs", "bbox", "min_elevation_m", "max_elevation_m", "mean_elevation_m")},\n'
+        '        "mesh": {"grid_size": grid_n, "elevation": dem["elevation_normalized"], "los_30d_cm": np.round(los_field, 5).tolist()},\n'
+        '    }'
+    )
+    src = src[:start_idx] + replacement + src[end_idx:]
+    with open("nisar-ephemeris-platform/backend/main.py", "w", encoding="utf-8") as f:
+        f.write(src)
+
+with open("nisar-ephemeris-platform/docker-compose.yml", "r", encoding="utf-8") as f:
+    dc = f.read()
+dc = dc.replace('volumes: ["./data:/data:ro"]', 'volumes: ["./data:/data"]', 1)
+with open("nisar-ephemeris-platform/docker-compose.yml", "w", encoding="utf-8") as f:
+    f.write(dc)
+
+with open("nisar-ephemeris-platform/frontend/index.html", "r", encoding="utf-8") as f:
+    html = f.read()
+if "demFile" not in html:
+    ui_snippet = (
+        '    <h2>SRTM / Copernicus GeoTIFF DEM</h2>\n'
+        '    <div class="controls">\n'
+        '      <input id="demFile" type="file" accept=".tif,.tiff" style="margin-top:0" />\n'
+        '      <button id="uploadDemBtn">Upload .TIF</button>\n'
+        '    </div>\n'
+    )
+    html = html.replace('    <h2>Cataloged Ephemeris Granules (NISAR_OE)</h2>', ui_snippet + '    <h2>Cataloged Ephemeris Granules (NISAR_OE)</h2>')
+    js_snippet = (
+        '    document.getElementById("uploadDemBtn").onclick = async () => {\n'
+        '      const inp = document.getElementById("demFile");\n'
+        '      if (!inp.files.length) return;\n'
+        '      const fd = new FormData();\n'
+        '      fd.append("file", inp.files[0]);\n'
+        '      const r = await fetch(`${API_BASE}/api/v1/dem/upload`, { method: "POST", body: fd });\n'
+        '      const meta = await r.json();\n'
+        '      document.getElementById("status").textContent = r.ok ? `DEM Loaded: ${meta.min_elevation_m}m-${meta.max_elevation_m}m ASL` : `DEM Error: ${meta.detail}`;\n'
+        '      await loadData();\n'
+        '    };\n'
+    )
+    html = html.replace('    loadData(); render();', js_snippet + '    loadData(); render();')
+    with open("nisar-ephemeris-platform/frontend/index.html", "w", encoding="utf-8") as f:
+        f.write(html)
+PY
+
+echo "Successfully upgraded $ROOT/ with rasterio SRTM GeoTIFF ingestion and WebGL2 .tif upload."
