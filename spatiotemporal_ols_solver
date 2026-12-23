@@ -1,26 +1,30 @@
-"""
-Multi-Pixel Spatiotemporal OLS Solver for NISAR InSAR Time-Series Stacks
-Vectorized per-pixel estimation of LOS velocity, intercept, R^2, RMSE, and 30-day projection
-with NaN/decorrelation masking and optional reference-pixel detrending.
-"""
+#!/usr/bin/env bash
+set -euo pipefail
 
+TARGET_DIR="${1:-nisar-ephemeris-platform}"
+
+if [ ! -d "$TARGET_DIR/backend" ]; then
+  echo "[ERROR] Directory '$TARGET_DIR/backend' not found. Run bootstrap_nisar_stack.sh first." >&2
+  exit 1
+fi
+
+echo "[1/3] Writing $TARGET_DIR/backend/spatiotemporal_ols_solver.py..."
+cat << 'EOF' > "$TARGET_DIR/backend/spatiotemporal_ols_solver.py"
 from __future__ import annotations
-
 from dataclasses import dataclass
 from typing import Dict, Optional, Sequence, Tuple
 import numpy as np
 
-
 @dataclass(frozen=True)
 class SpatiotemporalOLSResult:
-    slope_cm_per_day: np.ndarray      # (H, W) float64
-    velocity_cm_per_yr: np.ndarray    # (H, W) float64
-    intercept_cm: np.ndarray          # (H, W) float64
-    r_squared: np.ndarray             # (H, W) float64
-    rmse_cm: np.ndarray               # (H, W) float64
-    projection_30d_cm: np.ndarray     # (H, W) float64
-    valid_epoch_count: np.ndarray     # (H, W) int32
-    valid_mask: np.ndarray            # (H, W) bool
+    slope_cm_per_day: np.ndarray
+    velocity_cm_per_yr: np.ndarray
+    intercept_cm: np.ndarray
+    r_squared: np.ndarray
+    rmse_cm: np.ndarray
+    projection_30d_cm: np.ndarray
+    valid_epoch_count: np.ndarray
+    valid_mask: np.ndarray
 
     def summary(self) -> Dict[str, float]:
         m = self.valid_mask
@@ -37,7 +41,6 @@ class SpatiotemporalOLSResult:
             "min_projection_30d_cm": round(float(np.nanmin(self.projection_30d_cm[m])), 6),
         }
 
-
 def solve_spatiotemporal_ols(
     los_stack_cm: np.ndarray,
     days_elapsed: Sequence[float],
@@ -45,17 +48,12 @@ def solve_spatiotemporal_ols(
     forecast_horizon_days: float = 30.0,
     reference_pixel: Optional[Tuple[int, int]] = None,
 ) -> SpatiotemporalOLSResult:
-    """
-    Fit pixel-wise Ordinary Least Squares (OLS) across a 3D InSAR displacement stack.
-    """
     stack = np.asarray(los_stack_cm, dtype=np.float64)
     if stack.ndim != 3:
         raise ValueError(f"Expected 3D array (T, H, W), got shape {stack.shape}")
-
     t = np.asarray(days_elapsed, dtype=np.float64)
     if t.ndim != 1 or t.shape[0] != stack.shape[0]:
         raise ValueError(f"days_elapsed length {t.shape} must match stack T={stack.shape[0]}")
-
     if t.shape[0] < 2:
         raise ValueError("At least 2 epochs are required for OLS regression")
 
@@ -120,7 +118,6 @@ def solve_spatiotemporal_ols(
         valid_mask=valid_mask,
     )
 
-
 def synthesize_phoenix_basin_stack(
     grid_size: int = 48,
     days_elapsed: Sequence[float] = (0.0, 12.0, 24.0, 36.0),
@@ -128,10 +125,6 @@ def synthesize_phoenix_basin_stack(
     noise_std_cm: float = 0.0015,
     seed: int = 42,
 ) -> np.ndarray:
-    """
-    Generate a synthetic (T, H, W) Phoenix Basin InSAR LOS stack calibrated to
-    the canonical 4-epoch subsidence bowl at center pixel (23, 23).
-    """
     rng = np.random.default_rng(seed)
     xs = np.linspace(-1.0, 1.0, grid_size)
     zs = np.linspace(-1.0, 1.0, grid_size)
@@ -147,30 +140,78 @@ def synthesize_phoenix_basin_stack(
         noise = rng.normal(0.0, noise_std_cm, size=(grid_size, grid_size)) if idx > 0 else 0.0
         stack[idx] = los_val * bowl + noise
         stack[idx, r0, c0] = los_val
-
     return stack
+EOF
 
+echo "[2/3] Writing $TARGET_DIR/backend/spatiotemporal_routes.py..."
+cat << 'EOF' > "$TARGET_DIR/backend/spatiotemporal_routes.py"
+from typing import List, Optional, Tuple
+import numpy as np
+from fastapi import APIRouter, HTTPException
+from pydantic import BaseModel, Field
+from spatiotemporal_ols_solver import solve_spatiotemporal_ols, synthesize_phoenix_basin_stack
 
-if __name__ == "__main__":
-    epochs = [0.0, 12.0, 24.0, 36.0]
-    canonical_los = [0.000, -0.062, -0.118, -0.185]
-    stack = synthesize_phoenix_basin_stack(grid_size=48, days_elapsed=epochs, center_los_cm=canonical_los)
+router = APIRouter(prefix="/api/v1/spatiotemporal", tags=["spatiotemporal-ols"])
 
-    stack[2, 10, 10] = np.nan
-    stack[:, 0, 0] = np.nan
+class SpatiotemporalStackRequest(BaseModel):
+    days_elapsed: List[float] = Field(default=[0.0, 12.0, 24.0, 36.0])
+    los_stack_cm: Optional[List[List[List[float]]]] = None
+    grid_size: int = Field(default=48, ge=4, le=256)
+    min_valid_epochs: int = Field(default=3, ge=2)
+    forecast_horizon_days: float = Field(default=30.0, gt=0.0)
+    reference_pixel: Optional[Tuple[int, int]] = None
 
-    res = solve_spatiotemporal_ols(stack, days_elapsed=epochs, min_valid_epochs=3, forecast_horizon_days=30.0)
-    r0, c0 = 23, 23
+@router.post("/solve")
+async def solve_stack_endpoint(req: SpatiotemporalStackRequest):
+    if req.los_stack_cm is None:
+        stack = synthesize_phoenix_basin_stack(
+            grid_size=req.grid_size,
+            days_elapsed=req.days_elapsed,
+        )
+    else:
+        stack = np.asarray(req.los_stack_cm, dtype=np.float64)
 
-    print("=== Multi-Pixel Spatiotemporal OLS Summary (48x48 Stack) ===")
-    print(res.summary())
-    print()
-    print(f"=== Center Subsidence Bowl Pixel ({r0}, {c0}) ===")
-    print(f"Slope (cm/day):      {res.slope_cm_per_day[r0, c0]:.6f}")
-    print(f"Velocity (cm/yr):    {res.velocity_cm_per_yr[r0, c0]:.4f}")
-    print(f"Intercept (cm):      {res.intercept_cm[r0, c0]:.6f}")
-    print(f"R^2:                 {res.r_squared[r0, c0]:.6f}")
-    print(f"RMSE (cm):           {res.rmse_cm[r0, c0]:.6f}")
-    print(f"30-Day Proj (cm):    {res.projection_30d_cm[r0, c0]:.6f}")
-    print(f"Partial-NaN (10,10): valid_epochs={res.valid_epoch_count[10, 10]}, R^2={res.r_squared[10, 10]:.4f}")
+    try:
+        res = solve_spatiotemporal_ols(
+            los_stack_cm=stack,
+            days_elapsed=req.days_elapsed,
+            min_valid_epochs=req.min_valid_epochs,
+            forecast_horizon_days=req.forecast_horizon_days,
+            reference_pixel=req.reference_pixel,
+        )
+    except ValueError as exc:
+        raise HTTPException(status_code=422, detail=str(exc)) from exc
+
+    def _clean(arr: np.ndarray, decimals: int = 5):
+        rounded = np.round(arr, decimals)
+        return np.where(np.isfinite(rounded), rounded, None).tolist()
+
+    return {
+        "shape": list(stack.shape),
+        "summary": res.summary(),
+        "grids": {
+            "velocity_cm_per_yr": _clean(res.velocity_cm_per_yr, 4),
+            "r_squared": _clean(res.r_squared, 6),
+            "rmse_cm": _clean(res.rmse_cm, 6),
+            "projection_30d_cm": _clean(res.projection_30d_cm, 6),
+            "valid_epoch_count": res.valid_epoch_count.tolist(),
+        },
+    }
+EOF
+
+echo "[3/3] Wiring spatiotemporal_routes into $TARGET_DIR/backend/main.py..."
+python3 - << PY
+from pathlib import Path
+main_py = Path("$TARGET_DIR/backend/main.py")
+text = main_py.read_text(encoding="utf-8")
+if "spatiotemporal_routes" not in text:
+    text = text.replace(
+        "app = FastAPI(",
+        "from spatiotemporal_routes import router as spatiotemporal_router\n\napp = FastAPI("
+    )
+    text += "\napp.include_router(spatiotemporal_router)\n"
+    main_py.write_text(text, encoding="utf-8")
+PY
+
+echo "[DONE] Spatiotemporal multi-pixel OLS solver wired into $TARGET_DIR/backend/."
     print(f"Decorrelated (0,0):  valid_mask={res.valid_mask[0, 0]}")
